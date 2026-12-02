@@ -1,0 +1,4 @@
+# windres (windows-gnu toolchain) cannot handle spaces in include paths,
+# and this project lives in "EZ EDIT". Build artifacts go to a space-free folder.
+[build]
+target-dir = "C:/develop/ez-edit-target"
