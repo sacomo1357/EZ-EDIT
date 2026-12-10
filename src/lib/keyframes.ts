@@ -1,15 +1,32 @@
 import type { Clip, Ease, Keyframe, KfProp, Transform } from "../types";
 import { uid } from "./time";
+import { _t } from "./i18n";
 
 /** Properties that can be keyframed, in inspector order. */
-export const KF_PROPS: KfProp[] = ["x", "y", "scale", "scaleX", "scaleY", "rotation", "opacity", "volumeDb"];
+export const KF_PROPS: KfProp[] = ["x", "y", "scale", "scaleX", "scaleY", "rotation", "opacity", "volumeDb", "maskX", "maskY", "maskW", "maskH", "maskRot", "maskFeather"];
+
+/** Colour sliders that can be keyframed (the field names of ClipColor). */
+export const COLOR_KF_KEYS = ["exposure", "contrast", "highlights", "shadows", "saturation", "temperature", "tint", "sharpen", "vignette", "grain"] as const;
+export type ColorKfKey = (typeof COLOR_KF_KEYS)[number];
+export const colorProp = (k: ColorKfKey) => `color.${k}` as KfProp;
+export const COLOR_KF_PROPS: KfProp[] = COLOR_KF_KEYS.map(colorProp);
+export function isColorProp(p: KfProp): p is KfProp & `color.${ColorKfKey}` {
+  return p.startsWith("color.");
+}
+export const colorKeyOf = (p: KfProp) => p.slice(6) as ColorKfKey;
+
+/** keyframe prop → field of Clip.mask */
+export const MASK_FIELD = { maskX: "x", maskY: "y", maskW: "w", maskH: "h", maskRot: "rotation", maskFeather: "feather" } as const;
+export function isMaskProp(p: KfProp): p is keyof typeof MASK_FIELD {
+  return p in MASK_FIELD;
+}
 
 export const EASE_LABEL: Record<Exclude<Ease, "custom">, string> = {
-  linear: "선형 (Linear)",
-  in: "천천히 시작 (Ease In)",
-  out: "천천히 끝 (Ease Out)",
-  inout: "천천히 시작·끝 (Ease In-Out)",
-  hold: "정지 (Hold)",
+  linear: _t("선형 (Linear)"),
+  in: _t("천천히 시작 (Ease In)"),
+  out: _t("천천히 끝 (Ease Out)"),
+  inout: _t("천천히 시작·끝 (Ease In-Out)"),
+  hold: _t("정지 (Hold)"),
 };
 
 /** Cubic-bezier control points (CSS convention) for each preset. */
@@ -75,6 +92,8 @@ export function evalKeys(keys: Keyframe[], u: number): number {
 
 function baseValue(c: Clip, prop: KfProp): number {
   if (prop === "volumeDb") return c.audio.volumeDb;
+  if (isMaskProp(prop)) return c.mask ? c.mask[MASK_FIELD[prop]] : 0;
+  if (isColorProp(prop)) return c.color?.[colorKeyOf(prop)] ?? 0;
   const tr = c.transform as Transform;
   return (tr[prop] as number | undefined) ?? (prop === "scaleX" || prop === "scaleY" ? 1 : 0);
 }
@@ -169,6 +188,17 @@ export function allKeyTimes(c: Clip): number[] {
   if (!c.keyframes) return [];
   const set = new Set<number>();
   for (const ks of Object.values(c.keyframes)) for (const k of ks ?? []) set.add(Math.round(k.t * 1000) / 1000);
+  return [...set].sort((a, b) => a - b);
+}
+
+/** Keyframe times of the picture properties only (volume keys live on the clip's audio strip). */
+export function visualKeyTimes(c: Clip): number[] {
+  if (!c.keyframes) return [];
+  const set = new Set<number>();
+  for (const [prop, ks] of Object.entries(c.keyframes)) {
+    if (prop === "volumeDb") continue;
+    for (const k of ks ?? []) set.add(Math.round(k.t * 1000) / 1000);
+  }
   return [...set].sort((a, b) => a - b);
 }
 

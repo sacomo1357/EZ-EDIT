@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, Diamond, Spline, Trash2, X } from "lucide-re
 import { useStore } from "../store";
 import { EASE_BEZIER, EASE_LABEL, bezierOf, hasKeyframes, keyAt, segmentKey } from "../lib/keyframes";
 import type { Clip, Ease, KfProp } from "../types";
+import { _t } from "../lib/i18n";
 
 /**
  * ◇ / ◆ button at the end of a property row.
@@ -32,10 +33,10 @@ export function KfButton({ clip, props }: { clip: Clip; props: KfProp[] }) {
         }}
         title={
           !inClip
-            ? "재생 헤드가 클립 안에 있어야 키프레임을 추가할 수 있습니다"
+            ? _t("재생 헤드가 클립 안에 있어야 키프레임을 추가할 수 있습니다")
             : onKey
-              ? "키프레임 삭제 (우클릭: 이징·그래프)"
-              : "현재 위치에 키프레임 추가" + (animated ? " (우클릭: 이징·그래프)" : "")
+              ? _t("키프레임 삭제 (우클릭: 이징·그래프)")
+              : _t("현재 위치에 키프레임 추가") + (animated ? _t(" (우클릭: 이징·그래프)") : "")
         }
       >
         <Diamond size={11} strokeWidth={2.2} fill={onKey ? "currentColor" : "none"} />
@@ -64,7 +65,7 @@ function KfMenu({ clip, props, x, y, onClose }: { clip: Clip; props: KfProp[]; x
 
   return (
     <div className="ctx-menu kf-menu" ref={ref} style={{ left: x, top: y }}>
-      <div className="menu-title">이징 {seg ? "" : "(구간 없음)"}</div>
+      <div className="menu-title">{_t("이징")} {seg ? "" : _t("(구간 없음)")}</div>
       {(Object.keys(EASE_LABEL) as (keyof typeof EASE_LABEL)[]).map((e) => (
         <button key={e} disabled={!seg} className={seg?.ease === e ? "current" : ""} onClick={run(() => setEase(e))}>
           <EaseIcon ease={e} />
@@ -76,23 +77,15 @@ function KfMenu({ clip, props, x, y, onClose }: { clip: Clip; props: KfProp[]; x
         className={seg?.ease === "custom" ? "current" : ""}
         onClick={run(() => seg && useStore.setState({ graphEdit: { clipId: clip.id, prop: props[0], keyId: seg.id } }))}
       >
-        <Spline size={14} />
-        그래프 편집…
-      </button>
+        <Spline size={14} />{_t("그래프 편집…")}</button>
       <div className="divider" />
       <button onClick={run(() => s.gotoKeyframe(clip.id, -1, props[0]))}>
-        <ChevronLeft size={14} />
-        이전 키프레임
-      </button>
+        <ChevronLeft size={14} />{_t("이전 키프레임")}</button>
       <button onClick={run(() => s.gotoKeyframe(clip.id, 1, props[0]))}>
-        <ChevronRight size={14} />
-        다음 키프레임
-      </button>
+        <ChevronRight size={14} />{_t("다음 키프레임")}</button>
       <div className="divider" />
       <button onClick={run(() => props.forEach((p) => s.clearKeyframes(clip.id, p)))}>
-        <Trash2 size={14} />
-        이 속성의 키프레임 모두 삭제
-      </button>
+        <Trash2 size={14} />{_t("이 속성의 키프레임 모두 삭제")}</button>
     </div>
   );
 }
@@ -162,12 +155,12 @@ export function GraphEditor() {
     <div className="modal-backdrop" onPointerDown={close}>
       <div className="modal graph-modal" onPointerDown={(e) => e.stopPropagation()}>
         <header className="modal-head">
-          <h3>속도 그래프</h3>
-          <button className="ibtn" onClick={close} aria-label="닫기">
+          <h3>{_t("속도 그래프")}</h3>
+          <button className="ibtn" onClick={close} aria-label={_t("닫기")}>
             <X size={16} />
           </button>
         </header>
-        <p className="hint graph-hint">두 핸들을 끌어 가속·감속을 다듬습니다. 가로축은 시간, 세로축은 진행도입니다.</p>
+        <p className="hint graph-hint">{_t("두 핸들을 끌어 가속·감속을 다듬습니다. 가로축은 시간, 세로축은 진행도입니다.")}</p>
         <svg ref={svgRef} className="graph" viewBox={`0 0 ${G + PAD * 2} ${G + PAD * 2}`}>
           <rect x={PAD} y={PAD} width={G} height={G} className="graph-bg" />
           {[0.25, 0.5, 0.75].map((v) => (

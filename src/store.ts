@@ -1,40 +1,95 @@
 import { create } from "zustand";
 import { produce } from "immer";
-import type { AspectPreset, Clip, Ease, KfProp, MediaItem, PreviewZoom, Project, TextProps, Tool, Track, TrackKind, Transform } from "./types";
+import type {
+  AspectPreset,
+  Clip,
+  ClipFx,
+  ClipColor,
+  ClipMask,
+  ClipSpeed,
+  ClipTransition,
+  Ease,
+  KfProp,
+  MediaItem,
+  PreviewZoom,
+  Project,
+  TextProps,
+  Tool,
+  Track,
+  TrackKind,
+  Transform,
+  TransitionType,
+} from "./types";
 import {
-  ASPECTS,
-  DEFAULT_IMAGE_DURATION,
-  DEFAULT_TEXT_DURATION,
+  aspectSize,
   addTrack,
   clipEnd,
   createProject,
   defaultText,
   findFreeTrack,
   getMedia,
+  isFreeze,
   newClip,
   overlaps,
   packMain,
   projectDuration,
   rippleTrim,
+  sourceTime,
+  speedOf,
   splitClip,
   subtitleText,
   TEXT_STYLE_KEYS,
   trackAccepts,
 } from "./lib/project";
+import { DEFAULT_COLOR, takesColor } from "./lib/color";
+import { FILTER_BY_ID } from "./lib/filters";
+import type { FfmpegStatus } from "./lib/backend";
+import { settings } from "./lib/settings";
+import { defaultParams, effectById } from "./lib/plugins/registry";
+import { applyAttrs, pasteableGroups, snapshotAttrs } from "./lib/attrs";
+import type { AttrGroup, AttrSnapshot } from "./lib/attrs";
 import { snapFrame, uid } from "./lib/time";
-import { allKeyTimes, newKey, propAt, segmentKey, sortedKeys, writeProp } from "./lib/keyframes";
+import {
+  COLOR_KF_PROPS,
+  MASK_FIELD,
+  allKeyTimes,
+  colorKeyOf,
+  colorProp,
+  isColorProp,
+  isMaskProp,
+  newKey,
+  propAt,
+  segmentKey,
+  sortedKeys,
+  writeProp,
+} from "./lib/keyframes";
+import type { ColorKfKey } from "./lib/keyframes";
+import { defaultMask } from "./lib/effects";
+import { breakCompound, buildCompound, dropMediaClips } from "./lib/compound";
 import type { Cue } from "./lib/srt";
+import type { ParsedSubtitleFile, ResolvedSubtitleClip } from "./lib/subtitleImport";
+import { maxTransitionDur, prevAdjacent, pruneTransitions, trackCuts } from "./lib/transitions";
+import { _t } from "./lib/i18n";
 
+/** Volume range of the inspector slider and the timeline volume line, rounded to 0.1 dB. */
+const clampDb = (v: number) => Math.round(Math.min(20, Math.max(-60, v)) * 10) / 10;
+const DEFAULT_ADJUSTMENT_DURATION = 5;
+const FREEZE_DURATION = 3;
 const HISTORY_LIMIT = 200;
 const COALESCE_MS = 600;
 
+/** Drag from the resource panel: a media file, a transition preset or a filter. */
 export interface MediaDrag {
-  mediaId: string;
+  mediaId?: string;
+  transition?: TransitionType;
+  filter?: string;
   x: number;
   y: number;
 }
 
 interface EditorState {
+  /** start screen (project library) or the editor */
+  view: "home" | "editor";
   project: Project;
   projectPath: string | null;
   dirty: boolean;
@@ -49,6 +104,8 @@ interface EditorState {
   selectedClipId: string | null;
   /** every selected clip, primary included */
   selectedIds: string[];
+  /** selected transition, by the id of its incoming clip (exclusive with clip selection) */
+  selectedTransId: string | null;
   playhead: number;
   playing: boolean;
   /** shuttle speed: 1 normal, 2/4/8 fast forward, negative = reverse (J/K/L) */
@@ -69,11 +126,27 @@ interface EditorState {
 
   fonts: string[];
   ffmpegVersion: string | null | false;
+  /** where ffmpeg / ffprobe come from and whether they run (null until checked) */
+  ffmpegStatus: FfmpegStatus | null;
   /** GPU encoders that work on this machine (null while detecting) */
   hwEncoders: string[] | null;
   toast: { text: string; kind: "info" | "error" } | null;
   mediaDrag: MediaDrag | null;
   exportOpen: boolean;
+  /** attributes copied with "copy attributes" (null = nothing copied yet) */
+  attrClip: AttrSnapshot | null;
+  pasteAttrsOpen: boolean;
+  /** voice-over take in progress */
+  recording: { startedAt: number } | null;
+  /** preferences dialog, and the tab it shows */
+  prefsOpen: boolean;
+  prefsTab: string;
+  /** pending subtitle file waiting in the import customization dialog */
+  subtitleImport: ParsedSubtitleFile | null;
+  /** preview plays proxies (where they exist) instead of the originals */
+  proxyMode: boolean;
+  /** media ids whose proxy is being generated */
+  proxyBusy: string[];
 }
 
 interface EditorActions {
@@ -108,9 +181,20 @@ interface EditorActions {
   gotoMarker: (dir: -1 | 1) => void;
   splitAllAtPlayhead: () => void;
   toggleClipsEnabled: () => void;
+  /** plugin effects on a clip */
+  addClipFx: (clipId: string, fxId: string, params?: ClipFx["params"]) => void;
+  updateClipFx: (clipId: string, index: number, patch: ClipFx["params"], key?: string) => void;
+  removeClipFx: (clipId: string, index: number) => void;
+  toggleClipFx: (clipId: string, index: number) => void;
   copySelection: () => void;
   cutSelection: () => void;
   paste: () => void;
+  /** copy the selected clip's look/sound settings (not the clip itself) */
+  copyAttrs: () => void;
+  /** opens the "paste attributes" picker for the selected clips */
+  openPasteAttrs: () => void;
+  /** writes the chosen attribute groups of the copied clip onto every selected clip */
+  pasteAttrs: (groups: AttrGroup[]) => void;
   /** extract audio from the selected video, or restore it if already extracted */
   toggleDetachAudio: () => void;
   nudgeVolume: (deltaDb: number) => void;
@@ -123,8 +207,42 @@ interface EditorActions {
   notify: (text: string, kind?: "info" | "error") => void;
 
   addMediaClip: (mediaId: string, trackId?: string, start?: number) => void;
+  /**
+   * Puts a transition on the cut in front of clip `bId`; without it, on the cut nearest the playhead
+   * (the selected clip's track first, then the main track).
+   */
+  applyTransition: (type: TransitionType, bId?: string) => void;
+  updateTransition: (bId: string, patch: Partial<ClipTransition>, key?: string) => void;
+  removeTransition: (bId: string) => void;
+  selectTransition: (bId: string | null) => void;
   addText: () => void;
+  /** Adds a full-frame adjustment layer at the playhead (colour settings apply to everything below it). */
+  addAdjustment: () => void;
+  /**
+   * Adds a filter block: an adjustment-layer clip carrying the filter, which grades everything below it for its length.
+   * Without options it spans the selected clips (or 5 s at the playhead); `start` / `duration` / `trackId` place it.
+   */
+  addFilterBlock: (filterId: string, opts?: { start?: number; duration?: number; trackId?: string }) => void;
+  /** Sets (or swaps) the filter carried by one clip, keeping its strength. */
+  applyFilter: (filterId: string, clipId: string) => void;
+  setFilterIntensity: (clipId: string, intensity: number, undoKey?: string) => void;
+  removeFilter: (clipId: string) => void;
+  /**
+   * Changes the playback speed of a video / audio clip (and of the audio extracted from it). The source range
+   * stays the same, so the clip gets shorter or longer on the timeline.
+   */
+  setSpeed: (id: string, patch: Partial<ClipSpeed>, key?: string) => void;
+  /** Inserts a 3 s still of the frame under the playhead and pushes the rest of the track back. */
+  freezeFrame: () => void;
   addSubtitles: (cues: Cue[]) => void;
+  addSubtitleClips: (
+    entries: ResolvedSubtitleClip[],
+    placement: { trackMode: "new" | "existing" | "byStyle"; trackId: string; trackName: string },
+  ) => void;
+  /** Groups the selected clips into one compound clip (Alt+G). */
+  makeCompound: () => void;
+  /** Turns the selected compound clip(s) back into separate clips (Alt+Shift+G). */
+  breakCompound: () => void;
   splitAtPlayhead: () => void;
   splitAt: (clipId: string, t: number) => void;
   deleteSelected: () => void;
@@ -132,8 +250,24 @@ interface EditorActions {
   detachAudio: (clipId: string) => void;
   updateClip: (id: string, patch: Partial<Clip>, key?: string) => void;
   updateTransform: (id: string, patch: Partial<Transform>, key?: string) => void;
+  /** Edits the clip's mask (creates it from `base` when the clip has none); animated fields get a keyframe. */
+  updateMask: (id: string, patch: Partial<ClipMask>, key?: string) => void;
+  /** colour settings; keyframed sliders get a key at the playhead instead of a new static value */
+  updateColor: (id: string, patch: Partial<ClipColor>, key?: string) => void;
+  /** removes all colour settings, including their keyframes */
+  resetColor: (id: string) => void;
+  /** Removes the mask and its keyframes. */
+  removeMask: (id: string) => void;
   updateAudio: (id: string, patch: Partial<Clip["audio"]>, key?: string) => void;
   updateText: (id: string, patch: Partial<TextProps>, key?: string) => void;
+  /** Timeline volume line: static volume (dB) of a clip without volume keyframes. */
+  setVolume: (clipId: string, db: number, key?: string) => void;
+  /** Adds a volume keyframe at clip-local time `u` (value of the curve there unless given); returns its id. */
+  addVolumeKey: (clipId: string, u: number, db?: number) => string | null;
+  /** Moves a volume keyframe (time stays when `u` is omitted), kept between its neighbours. */
+  moveVolumeKey: (clipId: string, keyId: string, u: number | undefined, db: number, key?: string) => void;
+  /** Removes a volume keyframe; the last one leaves its value as the static volume. */
+  removeVolumeKey: (clipId: string, keyId: string) => void;
   /** ◇ button: add a keyframe at the playhead with the current value, or remove the one there. */
   toggleKeyframe: (clipId: string, props: KfProp[]) => void;
   /** Sets the easing of the segment at the playhead (or of a specific keyframe). */
@@ -141,6 +275,10 @@ interface EditorActions {
   clearKeyframes: (clipId: string, prop: KfProp) => void;
   /** Jump to the previous/next keyframe of a clip (one property, or any). */
   gotoKeyframe: (clipId: string, dir: -1 | 1, prop?: KfProp) => void;
+  /** eyedropper active: the next click on the preview picks the chroma-key colour of this clip */
+  colorPick: { clipId: string } | null;
+  /** show draggable handles for the selected clip's mask on the preview */
+  maskEdit: boolean;
   /** Bezier graph editor target */
   graphEdit: { clipId: string; prop: KfProp; keyId: string } | null;
   /** Copies a text clip's style (not its content) and Y position to every other text clip on its track. */
@@ -149,6 +287,15 @@ interface EditorActions {
   addTrack: (kind: TrackKind) => void;
   removeTrack: (id: string) => void;
   removeMedia: (id: string) => void;
+  /** creates a resource-panel folder and returns its id */
+  addBin: (name: string) => string;
+  renameBin: (id: string, name: string) => void;
+  /** deletes a folder; its media move back to the top level */
+  removeBin: (id: string) => void;
+  /** moves media into a folder (undefined = top level) */
+  moveMedia: (ids: string[], bin: string | undefined) => void;
+  /** points a media item at a different file (undoable; marks it online again) */
+  relinkMedia: (id: string, patch: Partial<MediaItem>) => void;
   /** Updates cached media info (filmstrips) in the project and all history snapshots, without an undo step. */
   patchMediaQuiet: (id: string, patch: Partial<MediaItem>) => void;
 
@@ -161,7 +308,18 @@ export type Store = EditorState & EditorActions;
 
 const initialProject = createProject();
 
+/** Writes `value` as a keyframed property's static value (used when its last keyframe goes away). Mutates the clip. */
+function setStaticProp(c: Clip, prop: KfProp, value: number) {
+  if (prop === "volumeDb") c.audio.volumeDb = value;
+  else if (isMaskProp(prop)) {
+    if (c.mask) (c.mask as unknown as Record<string, number>)[MASK_FIELD[prop]] = value;
+  } else if (isColorProp(prop)) {
+    c.color = { ...DEFAULT_COLOR, ...c.color, [colorKeyOf(prop)]: value };
+  } else (c.transform as unknown as Record<string, number>)[prop] = value;
+}
+
 export const useStore = create<Store>()((set, get) => ({
+  view: "home",
   project: initialProject,
   projectPath: null,
   dirty: false,
@@ -172,6 +330,7 @@ export const useStore = create<Store>()((set, get) => ({
   lastKeyAt: 0,
   selectedClipId: null,
   selectedIds: [],
+  selectedTransId: null,
   playhead: 0,
   playing: false,
   rate: 1,
@@ -182,15 +341,24 @@ export const useStore = create<Store>()((set, get) => ({
   timelineViewW: 1000,
   zoom: 60,
   tool: "select",
-  magnet: true,
-  snap: true,
+  magnet: settings().magnetDefault,
+  snap: settings().snapDefault,
   previewZoom: "fit",
   fonts: [],
   ffmpegVersion: null,
+  ffmpegStatus: null,
   hwEncoders: null,
   toast: null,
   mediaDrag: null,
   exportOpen: false,
+  attrClip: null,
+  pasteAttrsOpen: false,
+  recording: null,
+  prefsOpen: false,
+  prefsTab: "general",
+  subtitleImport: null,
+  proxyMode: localStorage.getItem("ez-proxy-mode") !== "off",
+  proxyBusy: [],
 
   edit: (recipe, key) => {
     const s = get();
@@ -199,6 +367,7 @@ export const useStore = create<Store>()((set, get) => ({
     const next = produce(s.project, (draft) => {
       recipe(draft);
       if (s.magnet) packMain(draft);
+      pruneTransitions(draft);
     });
     if (next === s.project) return;
     set({
@@ -255,14 +424,14 @@ export const useStore = create<Store>()((set, get) => ({
     set({ playing: false, rate: 1 });
     s.setPlayhead(snapFrame(s.playhead, s.project.fps) + n / s.project.fps);
   },
-  select: (id) => set({ selectedClipId: id, selectedIds: id ? [id] : [] }),
+  select: (id) => set({ selectedClipId: id, selectedIds: id ? [id] : [], selectedTransId: null }),
   toggleSelect: (id) => {
     const s = get();
     const has = s.selectedIds.includes(id);
     const ids = has ? s.selectedIds.filter((x) => x !== id) : [...s.selectedIds, id];
-    set({ selectedIds: ids, selectedClipId: has ? (ids[ids.length - 1] ?? null) : id });
+    set({ selectedIds: ids, selectedClipId: has ? (ids[ids.length - 1] ?? null) : id, selectedTransId: null });
   },
-  selectIds: (ids) => set({ selectedIds: ids, selectedClipId: ids[ids.length - 1] ?? null }),
+  selectIds: (ids) => set({ selectedIds: ids, selectedClipId: ids[ids.length - 1] ?? null, selectedTransId: null }),
   selectAll: () => get().selectIds(get().project.clips.map((c) => c.id)),
   selectSide: (side) => {
     const s = get();
@@ -317,7 +486,7 @@ export const useStore = create<Store>()((set, get) => ({
   toggleHoverScrub: () => {
     const on = !get().hoverScrub;
     set({ hoverScrub: on, hoverTime: null });
-    get().notify(`미리보기 축(호버 스크러빙) ${on ? "켜짐" : "꺼짐"}`);
+    get().notify(_t("미리보기 축(호버 스크러빙) {0}", on ? _t("켜짐") : _t("꺼짐")));
   },
   setHoverTime: (t) => set({ hoverTime: t }),
   fitTimeline: () => {
@@ -369,7 +538,7 @@ export const useStore = create<Store>()((set, get) => ({
     const clips = s.project.clips.filter((c) => s.selectedIds.includes(c.id));
     if (!clips.length) return;
     clipboard = structuredClone(clips);
-    s.notify(`클립 ${clips.length}개를 복사했습니다`);
+    s.notify(_t("클립 {0}개를 복사했습니다", clips.length));
   },
   cutSelection: () => {
     const s = get();
@@ -408,6 +577,34 @@ export const useStore = create<Store>()((set, get) => ({
     });
     if (created.length) get().selectIds(created);
   },
+  copyAttrs: () => {
+    const s = get();
+    const c = s.project.clips.find((x) => x.id === s.selectedClipId);
+    if (!c) return s.notify(_t("속성을 복사할 클립을 선택하세요"), "error");
+    const snap = snapshotAttrs(c);
+    set({ attrClip: snap });
+    s.notify(_t("속성을 복사했습니다 ({0}개 항목) — Ctrl+Alt+V로 붙여넣기", Object.keys(snap.groups).length));
+  },
+  openPasteAttrs: () => {
+    const s = get();
+    const targets = s.project.clips.filter((c) => s.selectedIds.includes(c.id));
+    if (!s.attrClip) return s.notify(_t("먼저 클립을 선택하고 속성을 복사하세요 (Ctrl+Alt+C)"), "error");
+    if (!targets.length) return s.notify(_t("속성을 붙여넣을 클립을 선택하세요"), "error");
+    if (!pasteableGroups(s.attrClip, targets).length) return s.notify(_t("선택한 클립에 붙여넣을 수 있는 속성이 없습니다"), "error");
+    set({ pasteAttrsOpen: true });
+  },
+  pasteAttrs: (groups) => {
+    const s = get();
+    const ids = editableSelection(s);
+    const snap = s.attrClip;
+    set({ pasteAttrsOpen: false });
+    if (!snap || !ids.length || !groups.length) return;
+    let n = 0;
+    s.edit((p) => {
+      for (const c of p.clips) if (ids.includes(c.id) && applyAttrs(c, snap, groups)) n++;
+    });
+    s.notify(n ? _t("클립 {0}개에 속성을 붙여넣었습니다", n) : _t("붙여넣을 수 있는 속성이 없었습니다"), n ? "info" : "error");
+  },
   toggleDetachAudio: () => {
     const s = get();
     const c = s.project.clips.find((x) => x.id === s.selectedClipId);
@@ -417,7 +614,7 @@ export const useStore = create<Store>()((set, get) => ({
     if (!video) return;
     if (!video.audioDetached) {
       s.detachAudio(video.id);
-      s.notify("오디오를 분리했습니다");
+      s.notify(_t("오디오를 분리했습니다"));
       return;
     }
     s.edit((p) => {
@@ -426,7 +623,7 @@ export const useStore = create<Store>()((set, get) => ({
       if (v) v.audioDetached = false;
     });
     s.select(video.id);
-    s.notify("오디오를 원래 클립으로 복원했습니다");
+    s.notify(_t("오디오를 원래 클립으로 복원했습니다"));
   },
   nudgeVolume: (delta) => {
     const s = get();
@@ -439,7 +636,7 @@ export const useStore = create<Store>()((set, get) => ({
       }
     }, "nudge-volume");
     const first = get().project.clips.find((c) => c.id === ids[0]);
-    if (first) s.notify(`볼륨 ${first.audio.volumeDb.toFixed(1)} dB`);
+    if (first) s.notify(_t("볼륨 {0} dB", first.audio.volumeDb.toFixed(1)));
   },
   setZoom: (z) => set({ zoom: Math.min(600, Math.max(4, z)) }),
   setTool: (t) => set({ tool: t }),
@@ -449,12 +646,37 @@ export const useStore = create<Store>()((set, get) => ({
     if (on) get().edit(() => {}, "magnet");
   },
   toggleSnap: () => set({ snap: !get().snap }),
+  addClipFx: (clipId, fxId, params) =>
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === clipId);
+      if (!c) return;
+      const def = effectById(fxId);
+      c.fx = [...(c.fx ?? []), { id: fxId, params: { ...(def ? defaultParams(def) : {}), ...params } }];
+    }),
+  updateClipFx: (clipId, index, patch, key) =>
+    get().edit((p) => {
+      const fx = p.clips.find((x) => x.id === clipId)?.fx?.[index];
+      if (fx) Object.assign(fx.params, patch);
+    }, key),
+  removeClipFx: (clipId, index) =>
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === clipId);
+      if (!c?.fx) return;
+      c.fx.splice(index, 1);
+      if (!c.fx.length) delete c.fx;
+    }),
+  toggleClipFx: (clipId, index) =>
+    get().edit((p) => {
+      const fx = p.clips.find((x) => x.id === clipId)?.fx?.[index];
+      if (fx) fx.off = !fx.off;
+    }),
   setPreviewZoom: (z) => set({ previewZoom: z }),
   setAspect: (a) =>
     get().edit((p) => {
       p.aspect = a;
-      p.width = ASPECTS[a].width;
-      p.height = ASPECTS[a].height;
+      const size = aspectSize(a);
+      p.width = size.width;
+      p.height = size.height;
     }),
   notify: (text, kind = "info") => {
     set({ toast: { text, kind } });
@@ -471,7 +693,7 @@ export const useStore = create<Store>()((set, get) => ({
       const m = getMedia(p, mediaId);
       if (!m) return;
       const type = m.kind;
-      const dur = m.kind === "image" ? DEFAULT_IMAGE_DURATION : Math.max(1 / p.fps, m.duration);
+      const dur = m.kind === "image" ? settings().imageSec : Math.max(1 / p.fps, m.duration);
       let t = snapFrame(start ?? s.playhead, p.fps);
       let track = trackId ? p.tracks.find((x) => x.id === trackId) : undefined;
       if (track && (!trackAccepts(track.kind, type) || track.locked)) track = undefined;
@@ -498,17 +720,235 @@ export const useStore = create<Store>()((set, get) => ({
     if (createdId) get().select(createdId);
   },
 
+  applyTransition: (type, bId) => {
+    const s = get();
+    const p0 = s.project;
+    let b = bId ? p0.clips.find((c) => c.id === bId) : undefined;
+    if (!b) {
+      const sel = p0.clips.find((c) => c.id === s.selectedClipId);
+      const main = p0.tracks.find((t) => t.kind === "main");
+      let cuts = [
+        ...(sel && sel.type !== "audio" ? trackCuts(p0, sel.trackId) : []),
+        ...(main && main.id !== sel?.trackId ? trackCuts(p0, main.id) : []),
+      ];
+      // nothing there: any unlocked video/overlay track
+      if (!cuts.length) {
+        cuts = p0.tracks.filter((t) => t.kind !== "audio" && !t.locked).flatMap((t) => trackCuts(p0, t.id));
+      }
+      // a cut on the selected clip's own edges wins; otherwise the one closest to the playhead
+      const own = sel && cuts.find((x) => x.b.id === sel.id || x.a.id === sel.id);
+      const near = [...cuts].sort((x, y) => Math.abs(x.t - s.playhead) - Math.abs(y.t - s.playhead))[0];
+      b = (own ?? near)?.b;
+    }
+    const a = b && prevAdjacent(p0, b);
+    if (!b || !a) {
+      s.notify(_t("전환을 넣을 컷이 없습니다. 같은 트랙에서 맞붙은 두 클립 사이에 놓으세요"), "error");
+      return;
+    }
+    const track = p0.tracks.find((t) => t.id === b!.trackId);
+    if (track?.locked) {
+      s.notify(_t("잠긴 트랙입니다"), "error");
+      return;
+    }
+    const id = b.id;
+    const dur = Math.min(b.transIn?.duration ?? settings().transSec, maxTransitionDur(a, b));
+    s.edit((p) => {
+      const c = p.clips.find((x) => x.id === id);
+      if (c) c.transIn = { type, duration: dur };
+    });
+    set({ selectedTransId: id, selectedClipId: null, selectedIds: [] });
+  },
+  updateTransition: (bId, patch, key) =>
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === bId);
+      if (c?.transIn) Object.assign(c.transIn, patch);
+    }, key),
+  removeTransition: (bId) => {
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === bId);
+      if (c) delete c.transIn;
+    });
+    if (get().selectedTransId === bId) set({ selectedTransId: null });
+  },
+  selectTransition: (bId) => set({ selectedTransId: bId, selectedClipId: null, selectedIds: [] }),
+
   addText: () => {
     const s = get();
     let createdId: string | null = null;
     s.edit((p) => {
       const t = snapFrame(s.playhead, p.fps);
-      const track = findFreeTrack(p, "overlay", t, DEFAULT_TEXT_DURATION);
-      const c = newClip("text", track.id, t, DEFAULT_TEXT_DURATION);
+      const track = findFreeTrack(p, "overlay", t, settings().textSec);
+      const c = newClip("text", track.id, t, settings().textSec);
       c.text = defaultText(pickFont(s.fonts));
-      c.name = "텍스트";
+      c.name = _t("텍스트");
       p.clips.push(c);
       createdId = c.id;
+    });
+    if (createdId) get().select(createdId);
+  },
+
+  addAdjustment: () => {
+    const s = get();
+    let createdId: string | null = null;
+    s.edit((p) => {
+      const t = snapFrame(s.playhead, p.fps);
+      const track = findFreeTrack(p, "overlay", t, DEFAULT_ADJUSTMENT_DURATION);
+      const c = newClip("adjustment", track.id, t, DEFAULT_ADJUSTMENT_DURATION);
+      c.color = { ...DEFAULT_COLOR };
+      c.name = _t("조정 레이어");
+      p.clips.push(c);
+      createdId = c.id;
+    });
+    if (createdId) get().select(createdId);
+  },
+
+  addFilterBlock: (filterId, opts) => {
+    const s = get();
+    const def = FILTER_BY_ID.get(filterId);
+    if (!def) return;
+    let createdId: string | null = null;
+    s.edit((p) => {
+      let start = opts?.start;
+      let dur = opts?.duration;
+      if (start === undefined && dur === undefined) {
+        // cover the selected picture clips, when there are any
+        const sel = p.clips.filter((c) => s.selectedIds.includes(c.id) && c.type !== "audio");
+        if (sel.length) {
+          start = Math.min(...sel.map((c) => c.start));
+          dur = Math.max(...sel.map((c) => c.start + c.duration)) - start;
+        }
+      }
+      start = snapFrame(Math.max(0, start ?? s.playhead), p.fps);
+      dur = Math.max(1 / p.fps, dur ?? DEFAULT_ADJUSTMENT_DURATION);
+      const wanted = opts?.trackId ? p.tracks.find((t) => t.id === opts.trackId) : undefined;
+      const track =
+        wanted && wanted.kind === "overlay" && !wanted.locked && !overlaps(p, wanted.id, start, dur)
+          ? wanted
+          : findFreeTrack(p, "overlay", start, dur);
+      const c = newClip("adjustment", track.id, start, dur);
+      c.name = def.name;
+      c.filter = { id: filterId, intensity: 100 };
+      p.clips.push(c);
+      createdId = c.id;
+    });
+    if (createdId) get().select(createdId);
+  },
+
+  applyFilter: (filterId, clipId) => {
+    const s = get();
+    const c0 = s.project.clips.find((c) => c.id === clipId);
+    if (!FILTER_BY_ID.has(filterId) || !c0) return;
+    if (!takesColor(c0)) {
+      s.notify(_t("이 클립에는 필터를 적용할 수 없습니다"), "error");
+      return;
+    }
+    if (s.project.tracks.find((t) => t.id === c0.trackId)?.locked) {
+      s.notify(_t("잠긴 트랙의 클립입니다"), "error");
+      return;
+    }
+    s.edit((p) => {
+      const c = p.clips.find((x) => x.id === clipId);
+      // keep the strength when the filter is swapped
+      if (c) c.filter = { id: filterId, intensity: c.filter?.intensity ?? 100 };
+    });
+  },
+
+  setFilterIntensity: (clipId, intensity, undoKey) =>
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === clipId);
+      if (c?.filter) c.filter = { ...c.filter, intensity: Math.min(100, Math.max(0, Math.round(intensity))) };
+    }, undoKey),
+
+  removeFilter: (clipId) =>
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === clipId);
+      if (c) delete c.filter;
+    }),
+
+  setSpeed: (id, patch, key) =>
+    get().edit((p) => {
+      const c0 = p.clips.find((x) => x.id === id);
+      if (!c0 || (c0.type !== "video" && c0.type !== "audio")) return;
+      // a video clip and the audio extracted from it share one speed
+      const vid = c0.type === "video" ? c0.id : c0.linkedVideoId;
+      const group = p.clips.filter((x) => x.id === c0.id || (!!vid && (x.id === vid || x.linkedVideoId === vid)));
+      for (const c of group) {
+        if (isFreeze(c) || (c.type !== "video" && c.type !== "audio")) continue;
+        const oldRate = speedOf(c);
+        const next: ClipSpeed = {
+          rate: oldRate,
+          keepPitch: c.speed?.keepPitch ?? true,
+          reverse: c.speed?.reverse ?? false,
+          curve: c.speed?.curve,
+          ...patch,
+        };
+        next.rate = Math.min(100, Math.max(0.1, next.rate));
+        // exact (not frame-snapped): rounding on every slider step would let the source range drift
+        let nd = Math.max(1 / p.fps, Math.round(((c.duration * oldRate) / next.rate) * 10000) / 10000);
+        const track = p.tracks.find((t) => t.id === c.trackId);
+        if (nd > c.duration && track?.kind !== "main") {
+          // outside the main track a longer clip must not run into the next one
+          const nextStart = Math.min(
+            Infinity,
+            ...p.clips.filter((o) => o.trackId === c.trackId && o.id !== c.id && o.start >= clipEnd(c) - 1e-4).map((o) => o.start),
+          );
+          nd = Math.max(1 / p.fps, Math.min(nd, nextStart - c.start));
+        }
+        c.duration = nd;
+        c.audio.fadeIn = Math.min(c.audio.fadeIn, nd);
+        c.audio.fadeOut = Math.min(c.audio.fadeOut, nd);
+        if (!next.curve?.length) delete next.curve;
+        c.speed = next.rate === 1 && !next.reverse && next.keepPitch && !next.curve ? undefined : next;
+      }
+    }, key),
+
+  freezeFrame: () => {
+    const s = get();
+    const p0 = s.project;
+    const t = snapFrame(s.playhead, p0.fps);
+    const under = (c: Clip) =>
+      c.type === "video" &&
+      !c.disabled &&
+      t > c.start + 1e-4 &&
+      t < clipEnd(c) - 1e-4 &&
+      !p0.tracks.find((x) => x.id === c.trackId)?.locked;
+    const sel = p0.clips.find((c) => c.id === s.selectedClipId);
+    const main = p0.tracks.find((x) => x.kind === "main");
+    const target =
+      sel && under(sel) ? sel : (p0.clips.find((c) => under(c) && c.trackId === main?.id) ?? p0.clips.find(under));
+    if (!target) {
+      s.notify(_t("재생 헤드 아래에 동영상 클립이 없습니다"), "error");
+      return;
+    }
+    if (isFreeze(target)) {
+      s.notify(_t("이미 정지 프레임입니다"), "error");
+      return;
+    }
+    const m = getMedia(p0, target.mediaId);
+    if (!m) return;
+    const srcT = Math.min(Math.max(0, sourceTime(target, t - target.start)), Math.max(0, m.duration - 1 / p0.fps));
+    let createdId: string | null = null;
+    s.edit((p) => {
+      if (!splitClip(p, target.id, t)) return;
+      // extracted audio is cut at the same point so it stays in step with the picture
+      const linked = p.clips.filter(
+        (a) => a.type === "audio" && a.linkedVideoId === target.id && t > a.start + 1e-4 && t < clipEnd(a) - 1e-4,
+      );
+      for (const a of linked) splitClip(p, a.id, t);
+      const tracks = new Set([target.trackId, ...linked.map((a) => a.trackId)]);
+      for (const o of p.clips) if (tracks.has(o.trackId) && o.start >= t - 1e-4) o.start += FREEZE_DURATION;
+      const f = newClip("video", target.trackId, t, FREEZE_DURATION, target.mediaId);
+      f.in = srcT;
+      f.speed = { rate: 0, keepPitch: true };
+      f.audioDetached = true;
+      f.name = _t("{0} (정지)", target.name ?? m.name);
+      f.transform = { ...target.transform };
+      if (target.blend) f.blend = target.blend;
+      if (target.chroma) f.chroma = { ...target.chroma };
+      if (target.color) f.color = { ...target.color, lut: target.color.lut && { ...target.color.lut } };
+      if (target.filter) f.filter = { ...target.filter };
+      p.clips.push(f);
+      createdId = f.id;
     });
     if (createdId) get().select(createdId);
   },
@@ -518,7 +958,7 @@ export const useStore = create<Store>()((set, get) => ({
     if (!cues.length) return;
     s.edit((p) => {
       const track = addTrack(p, "overlay");
-      track.name = "자막";
+      track.name = _t("자막");
       const font = pickFont(s.fonts);
       for (const cue of cues) {
         const start = snapFrame(cue.start, p.fps);
@@ -530,6 +970,66 @@ export const useStore = create<Store>()((set, get) => ({
         p.clips.push(c);
       }
     });
+  },
+
+  addSubtitleClips: (entries, placement) => {
+    const s = get();
+    if (!entries.length) return;
+    s.edit((p) => {
+      const groupTracks = new Map<string, Track>();
+      const resolveTrack = (group?: string) => {
+        if (placement.trackMode === "existing") {
+          const existing = p.tracks.find((t) => t.id === placement.trackId && t.kind === "overlay" && !t.locked);
+          if (existing) return existing;
+        }
+        const key = placement.trackMode === "byStyle" ? (group || _t("기본")) : "__single__";
+        let t = groupTracks.get(key);
+        if (!t) {
+          t = addTrack(p, "overlay");
+          t.name = placement.trackMode === "byStyle" ? `${placement.trackName || _t("자막")} · ${key}` : placement.trackName || _t("자막");
+          groupTracks.set(key, t);
+        }
+        return t;
+      };
+      for (const entry of entries) {
+        const track = resolveTrack(entry.trackGroup);
+        const start = snapFrame(entry.start, p.fps);
+        const dur = Math.max(1 / p.fps, snapFrame(entry.start + entry.duration, p.fps) - start);
+        const c = newClip("text", track.id, start, dur);
+        c.text = { ...entry.text };
+        c.transform.x = entry.x;
+        c.transform.y = entry.y;
+        c.transform.anchorX = entry.anchorX;
+        c.transform.anchorY = entry.anchorY;
+        c.name = entry.name;
+        p.clips.push(c);
+      }
+    });
+  },
+
+  makeCompound: () => {
+    const s = get();
+    const ids = editableSelection(s);
+    if (!ids.length) return s.notify(_t("컴파운드 클립으로 묶을 클립을 선택하세요"), "error");
+    let created: string | null = null;
+    s.edit((p) => {
+      created = buildCompound(p, ids);
+    });
+    if (!created) return;
+    get().select(created);
+    s.notify(ids.length === 1 ? _t("클립을 컴파운드 클립으로 만들었습니다") : _t("클립 {0}개를 컴파운드 클립으로 묶었습니다 — Alt+Shift+G로 해제", ids.length));
+  },
+
+  breakCompound: () => {
+    const s = get();
+    const ids = editableSelection(s).filter((id) => s.project.clips.find((c) => c.id === id)?.type === "compound");
+    if (!ids.length) return s.notify(_t("해제할 컴파운드 클립을 선택하세요"), "error");
+    const restored: string[] = [];
+    s.edit((p) => {
+      for (const id of ids) restored.push(...breakCompound(p, id));
+    });
+    if (restored.length) get().selectIds(restored);
+    s.notify(_t("컴파운드 클립을 해제했습니다 (클립 {0}개)", restored.length));
   },
 
   splitAtPlayhead: () => {
@@ -554,6 +1054,7 @@ export const useStore = create<Store>()((set, get) => ({
 
   deleteSelected: () => {
     const s = get();
+    if (s.selectedTransId) return s.removeTransition(s.selectedTransId);
     const ids = editableSelection(s);
     if (!ids.length) return;
     // deleting an extracted-audio clip gives the sound back to its video
@@ -593,8 +1094,9 @@ export const useStore = create<Store>()((set, get) => ({
       const track = findFreeTrack(p, "audio", c.start, c.duration);
       const a = newClip("audio", track.id, c.start, c.duration, c.mediaId);
       a.in = c.in;
+      if (c.speed) a.speed = { ...c.speed };
       a.audio = { ...c.audio };
-      a.name = `${m.name} (오디오)`;
+      a.name = _t("{0} (오디오)", m.name);
       a.linkedVideoId = c.id;
       c.audioDetached = true;
       p.clips.push(a);
@@ -618,6 +1120,49 @@ export const useStore = create<Store>()((set, get) => ({
       }
     }, key);
   },
+  updateMask: (id, patch, key) => {
+    const u = get().playhead;
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === id);
+      if (!c) return;
+      c.mask ??= defaultMask(p, c);
+      const local = snapFrame(u - c.start, p.fps);
+      const byField = Object.fromEntries(Object.entries(MASK_FIELD).map(([k, f]) => [f, k])) as Record<string, KfProp>;
+      for (const [f, v] of Object.entries(patch)) {
+        const prop = byField[f];
+        if (prop && typeof v === "number" && writeProp(c, prop, v, local, p.fps)) continue;
+        (c.mask as unknown as Record<string, unknown>)[f] = v;
+      }
+    }, key);
+  },
+  updateColor: (id, patch, key) => {
+    const u = get().playhead;
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === id);
+      if (!c) return;
+      const local = snapFrame(u - c.start, p.fps);
+      c.color = { ...DEFAULT_COLOR, ...c.color };
+      for (const [k, v] of Object.entries(patch)) {
+        if (typeof v === "number" && COLOR_KF_PROPS.includes(colorProp(k as ColorKfKey)) && writeProp(c, colorProp(k as ColorKfKey), v, local, p.fps)) continue;
+        (c.color as unknown as Record<string, unknown>)[k] = v;
+      }
+    }, key);
+  },
+  resetColor: (id) =>
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === id);
+      if (!c) return;
+      delete c.color;
+      for (const prop of COLOR_KF_PROPS) delete c.keyframes?.[prop];
+      if (c.keyframes && !Object.keys(c.keyframes).length) delete c.keyframes;
+    }),
+  removeMask: (id) =>
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === id);
+      if (!c) return;
+      delete c.mask;
+      for (const prop of Object.keys(MASK_FIELD) as KfProp[]) delete c.keyframes?.[prop];
+    }),
   updateAudio: (id, patch, key) =>
     get().edit((p) => {
       const c = p.clips.find((x) => x.id === id);
@@ -636,7 +1181,65 @@ export const useStore = create<Store>()((set, get) => ({
       const c = p.clips.find((x) => x.id === id);
       if (c?.text) Object.assign(c.text, patch);
     }, key),
+  setVolume: (clipId, db, key) =>
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === clipId);
+      if (c) c.audio.volumeDb = clampDb(db);
+    }, key),
+  addVolumeKey: (clipId, u, db) => {
+    let id: string | null = null;
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === clipId);
+      if (!c) return;
+      const t = Math.min(c.duration, Math.max(0, snapFrame(u, p.fps)));
+      const v = clampDb(db ?? propAt(c, "volumeDb", t));
+      c.keyframes ??= {};
+      const ks = (c.keyframes.volumeDb ??= []);
+      const near = ks.find((k) => Math.abs(k.t - t) < 0.5 / p.fps);
+      if (near) {
+        id = near.id;
+        return;
+      }
+      const prev = [...ks].sort((a, b) => a.t - b.t).filter((k) => k.t < t).pop();
+      const k = newKey(t, v, prev?.ease === "hold" ? "linear" : (prev?.ease ?? "linear"));
+      ks.push(k);
+      id = k.id;
+    });
+    return id;
+  },
+  moveVolumeKey: (clipId, keyId, u, db, key) =>
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === clipId);
+      const ks = c?.keyframes?.volumeDb;
+      if (!c || !ks) return;
+      const sorted = [...ks].sort((a, b) => a.t - b.t);
+      const i = sorted.findIndex((k) => k.id === keyId);
+      if (i < 0) return;
+      const k = ks.find((x) => x.id === keyId)!;
+      if (u != null) {
+        const lo = i > 0 ? sorted[i - 1].t + 1 / p.fps : 0;
+        const hi = i < sorted.length - 1 ? sorted[i + 1].t - 1 / p.fps : c.duration;
+        k.t = Math.min(Math.max(snapFrame(u, p.fps), lo), Math.max(lo, hi));
+      }
+      k.v = clampDb(db);
+    }, key),
+  removeVolumeKey: (clipId, keyId) =>
+    get().edit((p) => {
+      const c = p.clips.find((x) => x.id === clipId);
+      const ks = c?.keyframes?.volumeDb;
+      if (!c || !ks) return;
+      const i = ks.findIndex((k) => k.id === keyId);
+      if (i < 0) return;
+      const value = ks[i].v;
+      ks.splice(i, 1);
+      if (!ks.length) {
+        delete c.keyframes!.volumeDb;
+        c.audio.volumeDb = value;
+      }
+    }),
   graphEdit: null,
+  colorPick: null,
+  maskEdit: true,
   toggleKeyframe: (clipId, props) => {
     const s = get();
     const c0 = s.project.clips.find((c) => c.id === clipId);
@@ -662,8 +1265,7 @@ export const useStore = create<Store>()((set, get) => ({
         // the last key removed: keep the value it had as the static value
         if (!ks.length) {
           delete c.keyframes[prop];
-          if (prop === "volumeDb") c.audio.volumeDb = value;
-          else (c.transform as unknown as Record<string, number>)[prop] = value;
+          setStaticProp(c, prop, value);
         }
       }
     });
@@ -689,8 +1291,7 @@ export const useStore = create<Store>()((set, get) => ({
       if (!c?.keyframes?.[prop]) return;
       const value = propAt(c, prop, s.playhead - c.start);
       delete c.keyframes[prop];
-      if (prop === "volumeDb") c.audio.volumeDb = value;
-      else (c.transform as unknown as Record<string, number>)[prop] = value;
+      setStaticProp(c, prop, value);
     });
   },
   gotoKeyframe: (clipId, dir, prop) => {
@@ -719,7 +1320,7 @@ export const useStore = create<Store>()((set, get) => ({
         count++;
       }
     });
-    if (count) get().notify(`텍스트 ${count}개에 스타일을 적용했습니다`);
+    if (count) get().notify(_t("텍스트 {0}개에 스타일을 적용했습니다", count));
   },
   updateTrack: (id, patch) =>
     get().edit((p) => {
@@ -743,10 +1344,40 @@ export const useStore = create<Store>()((set, get) => ({
   removeMedia: (id) => {
     get().edit((p) => {
       p.media = p.media.filter((m) => m.id !== id);
-      p.clips = p.clips.filter((c) => c.mediaId !== id);
+      p.clips = dropMediaClips(p.clips, id);
     });
     set(keepExisting(get(), get().project));
   },
+
+  addBin: (name) => {
+    const id = uid("b_");
+    get().edit((p) => {
+      (p.bins ??= []).push({ id, name: name.trim() || _t("새 폴더") });
+    });
+    return id;
+  },
+  renameBin: (id, name) => {
+    const n = name.trim();
+    if (!n) return;
+    get().edit((p) => {
+      const b = p.bins?.find((x) => x.id === id);
+      if (b) b.name = n;
+    });
+  },
+  removeBin: (id) =>
+    get().edit((p) => {
+      p.bins = (p.bins ?? []).filter((b) => b.id !== id);
+      for (const m of p.media) if (m.bin === id) delete m.bin;
+    }),
+  moveMedia: (ids, bin) =>
+    get().edit((p) => {
+      for (const m of p.media) if (ids.includes(m.id)) bin ? (m.bin = bin) : delete m.bin;
+    }),
+  relinkMedia: (id, patch) =>
+    get().edit((p) => {
+      const m = p.media.find((x) => x.id === id);
+      if (m) Object.assign(m, patch, { offline: false });
+    }),
 
   patchMediaQuiet: (id, patch) => {
     const fix = (p: Project) =>
@@ -769,6 +1400,7 @@ export const useStore = create<Store>()((set, get) => ({
       future: [],
       selectedClipId: null,
       selectedIds: [],
+      selectedTransId: null,
       playhead: 0,
       playing: false,
       rate: 1,
@@ -786,9 +1418,17 @@ if (import.meta.env.DEV) (window as unknown as { __ez: typeof useStore }).__ez =
 let clipboard: Clip[] = [];
 
 /** Drops selected ids that no longer exist in `p`. */
-function keepExisting(s: EditorState, p: Project): Pick<EditorState, "selectedIds" | "selectedClipId"> {
+function keepExisting(
+  s: EditorState,
+  p: Project,
+): Pick<EditorState, "selectedIds" | "selectedClipId" | "selectedTransId"> {
   const ids = s.selectedIds.filter((id) => p.clips.some((c) => c.id === id));
-  return { selectedIds: ids, selectedClipId: ids.includes(s.selectedClipId ?? "") ? s.selectedClipId : (ids[ids.length - 1] ?? null) };
+  const trans = s.selectedTransId && p.clips.some((c) => c.id === s.selectedTransId && c.transIn) ? s.selectedTransId : null;
+  return {
+    selectedIds: ids,
+    selectedClipId: ids.includes(s.selectedClipId ?? "") ? s.selectedClipId : (ids[ids.length - 1] ?? null),
+    selectedTransId: trans,
+  };
 }
 
 /** Selected clips that are not on locked tracks. */

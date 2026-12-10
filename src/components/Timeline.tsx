@@ -1,12 +1,34 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Eye, EyeOff, Film, ImagePlus, Layers, Lock, LockOpen, Music, Volume2, VolumeX, X } from "lucide-react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
+import { settings } from "../lib/settings";
+import { usePlugins } from "../lib/plugins/registry";
+import { Blend, Eye, EyeOff, Film, ImagePlus, Layers, Lock, LockOpen, Music, Volume2, VolumeX, X } from "lucide-react";
 import { useStore } from "../store";
-import { allKeyTimes, shiftKeyframes } from "../lib/keyframes";
+import { propAt, shiftKeyframes, sortedKeys, visualKeyTimes } from "../lib/keyframes";
 import { edgeSpans } from "../lib/animation";
+import { TRANSITION_LABEL, trackCuts, transitionMap } from "../lib/transitions";
 import { fileUrl } from "../lib/backend";
-import { clipEnd, getMedia, maxClipDuration, overlaps, projectDuration, trackAccepts } from "../lib/project";
+import { drawWaveform, usePeaks } from "../lib/peaks";
+import { shortcutLabel, useBindingsVersion } from "../lib/shortcuts";
+import {
+  clipEnd,
+  getMedia,
+  hasSourceRange,
+  inAfterLeftTrim,
+  inAfterRightTrim,
+  hasCurve,
+  isReverse,
+  maxClipDuration,
+  maxLeftExtend,
+  overlaps,
+  projectDuration,
+  speedOf,
+  addTrack,
+  createTrack,
+  trackAccepts,
+} from "../lib/project";
 import { shortTime, snapFrame } from "../lib/time";
 import type { Clip, MediaItem, Track } from "../types";
+import { _t } from "../lib/i18n";
 
 export const HEADER_W = 168;
 const RULER_H = 28;
@@ -24,6 +46,8 @@ interface Preview {
   in: number;
   duration: number;
   valid: boolean;
+  /** dragged below the last track: dropping creates a new track of this kind */
+  newKind?: "overlay" | "audio";
 }
 
 interface DragInfo {
@@ -96,6 +120,8 @@ export default function Timeline() {
   const playing = useStore((s) => s.playing);
   const selectedIds = useStore((s) => s.selectedIds);
   const hoverScrub = useStore((s) => s.hoverScrub);
+  const selectedTransId = useStore((s) => s.selectedTransId);
+  const transDragging = useStore((s) => !!s.mediaDrag?.transition);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const lanesRef = useRef<HTMLDivElement>(null);
@@ -105,6 +131,8 @@ export default function Timeline() {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; clipId: string } | null>(null);
   const [viewW, setViewW] = useState(1000);
+  // horizontal scroll, quantised so clips only re-render (their visible filmstrip tiles) every 256 px
+  const [scrollX, setScrollX] = useState(0);
 
   const total = projectDuration(project);
   const contentW = Math.max((total + 30) * zoom, viewW - HEADER_W);
@@ -134,7 +162,14 @@ export default function Timeline() {
         el.scrollLeft += e.deltaY || e.deltaX;
         return;
       }
-      if (!e.ctrlKey) return;
+      // Preferences: "scroll" = Ctrl+wheel zooms; "zoom" = the plain wheel zooms and Ctrl+wheel scrolls sideways
+      const zoomMode = settings().wheel === "zoom";
+      if (zoomMode && e.ctrlKey) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY || e.deltaX;
+        return;
+      }
+      if (zoomMode ? e.ctrlKey : !e.ctrlKey) return;
       e.preventDefault();
       const s = useStore.getState();
       const rect = el.getBoundingClientRect();
@@ -147,9 +182,13 @@ export default function Timeline() {
       });
     };
     el.addEventListener("wheel", onWheel, { passive: false });
+    const onScroll = () => setScrollX(Math.floor(el.scrollLeft / 256) * 256);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
     return () => {
       ro.disconnect();
       el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("scroll", onScroll);
     };
   }, []);
 
@@ -168,19 +207,29 @@ export default function Timeline() {
     [mediaEdge],
   );
 
-  // Follow the playhead while playing, page by page: only when it was on screen and runs off the
-  // right edge. If the user scrolls it out of view, leave their scroll alone until it comes back.
+  // Follow the playhead while playing (Preferences: page by page, smoothly, or not at all): only when it was
+  // on screen and runs off the right edge. If the user scrolls it out of view, leave their scroll alone until it comes back.
   useEffect(() => {
     if (!playing) return;
     let wasVisible = true;
     return useStore.subscribe((s, prev) => {
       if (s.playhead === prev.playhead) return;
+      const mode = settings().follow;
+      if (mode === "off") return;
       const el = scrollRef.current;
       if (!el) return;
       const x = s.playhead * s.zoom;
       const left = el.scrollLeft;
-      const right = left + el.clientWidth - HEADER_W;
-      if (wasVisible && x > right - 40 && x <= right + s.zoom) {
+      const view = el.clientWidth - HEADER_W;
+      const right = left + view;
+      if (mode === "smooth") {
+        // once the playhead passes 60 % of the view it stays there while the timeline glides underneath
+        const edge60 = left + view * 0.6;
+        if (wasVisible && x > edge60 && x <= right + s.zoom) {
+          el.scrollLeft = Math.max(0, x - view * 0.6);
+          return;
+        }
+      } else if (wasVisible && x > right - 40 && x <= right + s.zoom) {
         el.scrollLeft = Math.max(0, x - 80);
         wasVisible = true;
         return;
@@ -188,6 +237,9 @@ export default function Timeline() {
       wasVisible = x >= left && x <= right - 40;
     });
   }, [playing]);
+
+  const ghostKind = preview?.newKind;
+  const lanesHeight = trackTops.height + (ghostKind ? rowHeight(createTrack(ghostKind, "")) : 0);
 
   const trackAtY = (clientY: number): Track | undefined => {
     const rect = lanesRef.current!.getBoundingClientRect();
@@ -290,16 +342,21 @@ export default function Timeline() {
       const over = trackAtY(d.lastY);
       const target = over && trackAccepts(over.kind, c.type) && !over.locked ? over : p.tracks.find((t) => t.id === c.trackId)!;
       next = { ...next, start: ns, trackId: target.id };
+      // pointer below the last track: a new track is created on drop (audio clip -> audio track, anything else -> overlay)
+      const laneY = d.lastY - lanesRef.current!.getBoundingClientRect().top;
+      if (laneY >= trackTops.height) next.newKind = c.type === "audio" ? "audio" : "overlay";
     } else if (d.mode === "trim-l") {
-      const hasSource = c.type === "video" || c.type === "audio";
+      const hasSource = hasSourceRange(c);
+      // how far the left edge may still move earlier (source runs out); speed changes this
+      const room = hasSource ? maxLeftExtend(p, c) : Infinity;
       let ns = c.start + dt;
-      ns = Math.max(ns, 0, hasSource ? c.start - c.in : -Infinity);
+      ns = Math.max(ns, 0, c.start - room);
       ns = Math.min(ns, clipEnd(c) - minDur);
       const sn = snapTo(ns, d.targets, snapOn);
-      if (sn.d !== Infinity && sn.t < clipEnd(c) - minDur && (!hasSource || sn.t >= c.start - c.in)) ns = sn.t;
+      if (sn.d !== Infinity && sn.t < clipEnd(c) - minDur && sn.t >= c.start - room) ns = sn.t;
       ns = snapFrame(ns, p.fps);
       const delta = ns - c.start;
-      next = { ...next, start: ns, in: hasSource ? c.in + delta : c.in, duration: c.duration - delta };
+      next = { ...next, start: ns, in: hasSource ? inAfterLeftTrim(c, delta) : c.in, duration: c.duration - delta };
     } else {
       const max = maxClipDuration(p, c);
       let ne = clipEnd(c) + dt;
@@ -307,11 +364,11 @@ export default function Timeline() {
       if (sn.d !== Infinity) ne = sn.t;
       let nd = Math.min(max, Math.max(minDur, ne - c.start));
       nd = Math.min(max, snapFrame(nd, p.fps));
-      next = { ...next, duration: nd };
+      next = { ...next, duration: nd, in: hasSourceRange(c) ? inAfterRightTrim(c, nd) : c.in };
     }
 
     const track = p.tracks.find((t) => t.id === next.trackId)!;
-    next.valid = (track.kind === "main" && s.magnet) || !overlaps(p, next.trackId, next.start, next.duration, [c.id]);
+    next.valid = next.newKind != null || (track.kind === "main" && s.magnet) || !overlaps(p, next.trackId, next.start, next.duration, [c.id]);
     setPreview(next);
   };
 
@@ -327,7 +384,7 @@ export default function Timeline() {
       if (!c) return;
       // left trim moves the clip's local time origin; keep keyframes where they were on screen
       if (d.mode === "trim-l") shiftKeyframes(c, pv.start - c.start);
-      c.trackId = pv.trackId;
+      c.trackId = pv.newKind ? addTrack(p, pv.newKind).id : pv.trackId;
       c.start = pv.start;
       c.in = pv.in;
       c.duration = pv.duration;
@@ -378,7 +435,7 @@ export default function Timeline() {
         <div className="tl-inner" style={{ width: HEADER_W + contentW }}>
           <div className="tl-ruler-row" style={{ height: RULER_H }}>
             <div className="tl-corner" style={{ width: HEADER_W }}>
-              <span className="muted small">{project.tracks.length}개 트랙</span>
+              <span className="muted small">{_t("{0}개 트랙", project.tracks.length)}</span>
             </div>
             <Ruler width={contentW} zoom={zoom} fps={project.fps} onPointerDown={scrub} />
           </div>
@@ -392,7 +449,7 @@ export default function Timeline() {
             <div
               className="tl-lanes"
               ref={lanesRef}
-              style={{ width: contentW, height: trackTops.height }}
+              style={{ width: contentW, height: lanesHeight }}
               onPointerMove={(e) => {
                 if (hoverScrub && e.buttons === 0 && !drag.current) useStore.getState().setHoverTime(timeAtX(e.clientX));
               }}
@@ -408,9 +465,17 @@ export default function Timeline() {
                   onPointerDown={onLanePointerDown}
                 />
               ))}
+              {ghostKind && (
+                <div
+                  className={`lane ${ghostKind} new-ghost`}
+                  style={{ top: trackTops.height, height: rowHeight(createTrack(ghostKind, "")) }}
+                />
+              )}
               {project.clips.map((c) => {
                 const pv = preview?.clipId === c.id ? preview : null;
-                const track = project.tracks.find((t) => t.id === (pv?.trackId ?? c.trackId));
+                const track = pv?.newKind
+                  ? createTrack(pv.newKind, "")
+                  : project.tracks.find((t) => t.id === (pv?.trackId ?? c.trackId));
                 if (!track) return null;
                 return (
                   <ClipView
@@ -418,12 +483,14 @@ export default function Timeline() {
                     clip={c}
                     media={getMedia(project, c.mediaId)}
                     track={track}
-                    top={trackTops.map.get(track.id)!}
+                    top={pv?.newKind ? trackTops.height : trackTops.map.get(track.id)!}
                     zoom={zoom}
                     selected={selectedIds.includes(c.id)}
                     left={(pv?.start ?? c.start) * zoom}
                     width={(pv?.duration ?? c.duration) * zoom}
                     sourceIn={pv?.in ?? c.in}
+                    viewFrom={scrollX - HEADER_W - 256}
+                    viewTo={scrollX + viewW + 256}
                     invalid={pv ? !pv.valid : false}
                     onPointerDown={onClipPointerDown}
                     onPointerMove={onClipPointerMove}
@@ -436,14 +503,59 @@ export default function Timeline() {
                   />
                 );
               })}
+              {/* transitions: a badge centred on each cut that has one */}
+              {!preview &&
+                project.clips.map((b) => {
+                  const side = b.transIn && transitionMap(project).get(b.id)?.in;
+                  const track = side && project.tracks.find((t) => t.id === b.trackId);
+                  if (!side || !track) return null;
+                  const w = Math.max(16, side.d * zoom);
+                  return (
+                    <div
+                      key={`tr-${b.id}`}
+                      className={`tl-trans ${selectedTransId === b.id ? "selected" : ""}`}
+                      style={{
+                        left: side.cut * zoom - w / 2,
+                        width: w,
+                        top: trackTops.map.get(track.id)! + rowHeight(track) / 2 - 9,
+                      }}
+                      title={_t("{0} · {1}초", TRANSITION_LABEL[side.type], side.d.toFixed(2))}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        e.stopPropagation();
+                        setMenu(null);
+                        useStore.getState().selectTransition(b.id);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        useStore.getState().removeTransition(b.id);
+                      }}
+                    >
+                      <Blend size={11} strokeWidth={2} />
+                    </div>
+                  );
+                })}
+              {/* while a transition is dragged in, show where it can land */}
+              {transDragging &&
+                project.tracks
+                  .filter((t) => t.kind !== "audio" && !t.locked)
+                  .flatMap((t) =>
+                    trackCuts(project, t.id).map((x) => (
+                      <div
+                        key={`cut-${x.b.id}`}
+                        className="tl-cut-target"
+                        style={{ left: x.t * zoom - 2, top: trackTops.map.get(t.id)! + 2, height: rowHeight(t) - 4 }}
+                      />
+                    )),
+                  )}
               <HoverLine height={trackTops.height} />
               <PlayheadLine height={trackTops.height} />
             </div>
           </div>
           {project.clips.length > 0 && (
             <div className="tl-newtrack" data-drop-newtrack style={{ marginLeft: HEADER_W }}>
-              여기에 놓으면 새 트랙에 배치됩니다
-            </div>
+              {_t("여기에 놓으면 새 트랙에 배치됩니다")}</div>
           )}
         </div>
       </div>
@@ -451,8 +563,8 @@ export default function Timeline() {
         <div className="tl-empty" style={{ left: HEADER_W + 16, top: RULER_H + 16 }}>
           <ImagePlus size={22} strokeWidth={1.6} />
           <div>
-            <strong>미디어를 이곳으로 끌어와 편집을 시작하세요</strong>
-            <span>리소스 패널의 파일을 끌어오거나, 파일을 더블클릭하면 메인 트랙에 추가됩니다</span>
+            <strong>{_t("미디어를 이곳으로 끌어와 편집을 시작하세요")}</strong>
+            <span>{_t("리소스 패널의 파일을 끌어오거나, 파일을 더블클릭하면 메인 트랙에 추가됩니다")}</span>
           </div>
         </div>
       )}
@@ -505,7 +617,7 @@ function RulerMarks() {
           {outP != null && <span className="out">O</span>}
         </div>
       )}
-      {markers?.map((m) => <div key={m.id} className="marker" style={{ left: m.time * zoom }} title="마커 (M: 추가/삭제)" />)}
+      {markers?.map((m) => <div key={m.id} className="marker" style={{ left: m.time * zoom }} title={_t("마커 (M: 추가/삭제)")} />)}
     </>
   );
 }
@@ -572,7 +684,7 @@ function TrackHeader({ track }: { track: Track }) {
           <button
             className={track.hidden ? "off" : ""}
             onClick={() => updateTrack(track.id, { hidden: !track.hidden })}
-            title={track.hidden ? "트랙 보이기" : "트랙 숨기기"}
+            title={track.hidden ? _t("트랙 보이기") : _t("트랙 숨기기")}
           >
             {track.hidden ? <EyeOff {...TI} /> : <Eye {...TI} />}
           </button>
@@ -580,19 +692,19 @@ function TrackHeader({ track }: { track: Track }) {
         <button
           className={track.muted ? "off" : ""}
           onClick={() => updateTrack(track.id, { muted: !track.muted })}
-          title={track.muted ? "음소거 해제" : "음소거"}
+          title={track.muted ? _t("음소거 해제") : _t("음소거")}
         >
           {track.muted ? <VolumeX {...TI} /> : <Volume2 {...TI} />}
         </button>
         <button
           className={track.locked ? "on" : ""}
           onClick={() => updateTrack(track.id, { locked: !track.locked })}
-          title={track.locked ? "잠금 해제" : "트랙 잠금"}
+          title={track.locked ? _t("잠금 해제") : _t("트랙 잠금")}
         >
           {track.locked ? <Lock {...TI} /> : <LockOpen {...TI} />}
         </button>
         {track.kind !== "main" && (
-          <button className="del" onClick={() => removeTrack(track.id)} title="트랙 삭제 (포함된 클립도 삭제)">
+          <button className="del" onClick={() => removeTrack(track.id)} title={_t("트랙 삭제 (포함된 클립도 삭제)")}>
             <X {...TI} />
           </button>
         )}
@@ -610,6 +722,9 @@ interface ClipViewProps {
   left: number;
   width: number;
   sourceIn: number;
+  /** visible range in lane pixels (filmstrip tiles outside it are not drawn) */
+  viewFrom: number;
+  viewTo: number;
   selected: boolean;
   invalid: boolean;
   onPointerDown: (e: React.PointerEvent, c: Clip) => void;
@@ -618,15 +733,141 @@ interface ClipViewProps {
   onContextMenu: (e: React.MouseEvent) => void;
 }
 
+const VOL_MIN = -60;
+const VOL_MAX = 20;
+const VOL_PAD = 8;
+
+/**
+ * Volume line over a selected clip: drag it up/down to change the volume (a dB label follows), drag it on a
+ * clip with keyframes to add one, drag the dots to move them (time and value), double-click the line to add a
+ * keyframe and a dot (or right-click it) to remove it.
+ */
+function VolumeLine({ clip, height, strip }: { clip: Clip; height: number; strip?: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [tip, setTip] = useState<{ x: number; y: number; db: number } | null>(null);
+  const keys = sortedKeys(clip, "volumeDb");
+  const pad = strip ? 3 : VOL_PAD;
+  const span = height - 2 * pad;
+  const dbToY = (db: number) => pad + (1 - (Math.min(VOL_MAX, Math.max(VOL_MIN, db)) - VOL_MIN) / (VOL_MAX - VOL_MIN)) * span;
+  const snapDb = (db: number) => {
+    const r = Math.round(Math.min(VOL_MAX, Math.max(VOL_MIN, db)) * 10) / 10;
+    return Math.abs(r) < 0.6 ? 0 : r; // sticks to 0 dB
+  };
+  const yToDb = (y: number) => snapDb(VOL_MIN + (1 - (y - pad) / span) * (VOL_MAX - VOL_MIN));
+  // the thin strip under a video clip is too short for an absolute mapping: dragging is relative there
+  const STRIP_DB_PER_PX = 0.5;
+
+  // the curve, sampled so eased segments look right
+  const dur = Math.max(1e-6, clip.duration);
+  const times = new Set<number>([0, dur, ...keys.map((k) => k.t)]);
+  if (keys.length > 1) for (let i = 1; i < 80; i++) times.add((dur * i) / 80);
+  const pts = [...times]
+    .filter((t) => t >= 0 && t <= dur)
+    .sort((a, b) => a - b)
+    .map((t) => `${((t / dur) * 1000).toFixed(1)},${dbToY(propAt(clip, "volumeDb", t)).toFixed(1)}`)
+    .join(" ");
+
+  const pointer = (e: { clientX: number; clientY: number }) => {
+    const r = ref.current!.getBoundingClientRect();
+    return { u: ((e.clientX - r.left) / Math.max(1, r.width)) * dur, x: e.clientX - r.left, y: e.clientY - r.top };
+  };
+
+  type Mode = "line" | { keyId: string };
+  const startDrag = (e: React.PointerEvent, mode: Mode) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement | SVGElement;
+    el.setPointerCapture(e.pointerId);
+    const s = useStore.getState();
+    const drag = `${clip.id}-volline-${performance.now()}`;
+    const down = pointer(e);
+    const keyed = keys.length > 0;
+    const startDb = typeof mode === "object" ? (keys.find((k) => k.id === mode.keyId)?.v ?? 0) : propAt(clip, "volumeDb", down.u);
+    let keyId = typeof mode === "object" ? mode.keyId : null;
+    let started = typeof mode === "object";
+    const move = (ev: PointerEvent) => {
+      const p = pointer(ev);
+      if (!started) {
+        if (Math.abs(ev.clientY - e.clientY) < 2) return;
+        started = true;
+        // a clip with keyframes grows a new one where the line was grabbed
+        if (keyed) keyId = s.addVolumeKey(clip.id, down.u);
+      }
+      const db = strip ? snapDb(startDb + (e.clientY - ev.clientY) * STRIP_DB_PER_PX) : yToDb(p.y);
+      if (keyId) s.moveVolumeKey(clip.id, keyId, typeof mode === "object" ? p.u : undefined, db, drag);
+      else s.setVolume(clip.id, db, drag);
+      setTip({ x: p.x, y: dbToY(db), db });
+    };
+    const up = () => {
+      setTip(null);
+      el.removeEventListener("pointermove", move as EventListener);
+      el.removeEventListener("pointerup", up);
+      el.removeEventListener("pointercancel", up);
+    };
+    el.addEventListener("pointermove", move as EventListener);
+    el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
+  };
+
+  return (
+    <div className={`vol-layer ${strip ? "strip" : ""}`} ref={ref} style={strip ? { height } : undefined}>
+      <svg viewBox={`0 0 1000 ${height}`} preserveAspectRatio="none">
+        <polyline className="vol-line" points={pts} />
+        <polyline
+          className="vol-hit"
+          points={pts}
+          onPointerDown={(e) => startDrag(e, "line")}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            useStore.getState().addVolumeKey(clip.id, pointer(e).u);
+          }}
+          onContextMenu={(e) => e.stopPropagation()}
+        />
+      </svg>
+      {keys.map((k) => (
+        <div
+          key={k.id}
+          className="vol-key"
+          style={{ left: `${(k.t / dur) * 100}%`, top: dbToY(k.v) }}
+          title={_t("{0} dB — 더블클릭 또는 우클릭: 키프레임 삭제", k.v.toFixed(1))}
+          onPointerDown={(e) => startDrag(e, { keyId: k.id })}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            useStore.getState().removeVolumeKey(clip.id, k.id);
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            useStore.getState().removeVolumeKey(clip.id, k.id);
+          }}
+        />
+      ))}
+      {tip && (
+        <div
+          className="vol-tip"
+          style={{ left: Math.max(24, tip.x), top: strip ? -28 : Math.min(height - 24, Math.max(2, tip.y - 28)) }}
+        >
+          {tip.db.toFixed(1)}dB
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ClipView(props: ClipViewProps) {
   const { clip: c, media, track, top, zoom, left, width, selected, invalid } = props;
   const h = rowHeight(track);
+  const hasSound = c.type === "audio" || (c.type === "video" && !!media?.hasAudio && !c.audioDetached);
   const label = c.type === "text" ? c.text?.text.split("\n")[0] : c.name ?? media?.name;
   const strip = c.type === "video" && media?.filmstrip && media.filmstripCount ? media : null;
   const thumb = !strip && (c.type === "video" || c.type === "image") && media?.thumbnail ? fileUrl(media.thumbnail) : null;
+  // video clips that carry sound get a thin audio strip along the bottom (picture above, volume below)
+  const AS = c.type === "video" && hasSound ? (h >= 60 ? 22 : 16) : 0;
   return (
     <div
-      className={`clip ${c.type} ${selected ? "selected" : ""} ${c.disabled ? "disabled" : ""} ${invalid ? "invalid" : ""} ${media?.offline ? "offline" : ""} ${
+      data-clip={c.id}
+      className={`clip ${c.type} ${c.type === "adjustment" && c.filter ? "filter-block" : ""} ${selected ? "selected" : ""} ${c.disabled ? "disabled" : ""} ${invalid ? "invalid" : ""} ${media?.offline ? "offline" : ""} ${
         c.audioDetached ? "detached" : ""
       }`}
       style={{
@@ -643,7 +884,28 @@ function ClipView(props: ClipViewProps) {
       title={`${label ?? ""}\n${c.duration.toFixed(2)}s`}
     >
       {strip && (
-        <Filmstrip media={strip} sourceIn={props.sourceIn} width={Math.max(2, width)} height={h - 6} zoom={zoom} />
+        <Filmstrip
+          media={strip}
+          sourceIn={props.sourceIn}
+          width={Math.max(2, width)}
+          height={h - 6 - AS}
+          bottom={AS}
+          zoom={zoom}
+          visFrom={props.viewFrom - left}
+          visTo={props.viewTo - left}
+        />
+      )}
+      {AS > 0 && <div className="audio-strip" style={{ height: AS }} />}
+      {hasSound && media && !media.offline && !c.disabled && speedOf(c) > 0 && (
+        <Waveform
+          path={media.path}
+          clip={c}
+          sourceIn={props.sourceIn}
+          width={Math.max(2, width)}
+          height={AS > 0 ? AS - 2 : h - 6}
+          strip={AS > 0}
+          zoom={zoom}
+        />
       )}
       {c.audio.fadeIn > 0 && c.type !== "image" && c.type !== "text" && (
         <div className="fade in" style={{ width: c.audio.fadeIn * zoom }} />
@@ -660,55 +922,110 @@ function ClipView(props: ClipViewProps) {
         </>
       )}
       <span className="clabel">
-        {c.type === "text" ? "T " : c.type === "audio" ? "♪ " : ""}
+        {c.type === "text" ? "T " : c.type === "audio" ? "♪ " : c.type === "adjustment" ? (c.filter ? "✦ " : "◐ ") : c.type === "compound" ? "▣ " : ""}
         {label}
       </span>
+      {c.speed && (c.speed.rate !== 1 || c.speed.reverse || hasCurve(c)) && (
+        <span className="spd-badge">
+          {isReverse(c) ? "◀ " : ""}
+          {speedOf(c) === 0 ? _t("정지") : hasCurve(c) ? _t("곡선 ") : ""}
+          {speedOf(c) === 0 ? "" : `${Number(speedOf(c).toFixed(2))}×`}
+        </span>
+      )}
       {/* keyframes of the selected clip, as small diamonds along its bottom edge */}
-      {selected && c.keyframes && (
-        <div className="kf-marks">
-          {allKeyTimes(c)
+      {selected && c.keyframes && c.type !== "audio" && (
+        <div className="kf-marks" style={{ bottom: AS + 1 }}>
+          {visualKeyTimes(c)
             .filter((t) => t >= 0 && t <= c.duration + 1e-6)
             .map((t) => (
               <span key={t} className="kf-mark" style={{ left: (t - (props.sourceIn - c.in)) * zoom }} />
             ))}
         </div>
       )}
+      {selected && hasSound && !c.disabled && !track.locked && !invalid &&
+        (AS > 0 ? <VolumeLine clip={c} height={AS} strip /> : <VolumeLine clip={c} height={h - 10} />)}
       <div className="edge l" />
       <div className="edge r" />
     </div>
   );
 }
 
-const MAX_TILES = 300;
+/** Waveform of the clip's source window, drawn on a canvas that fills the audio strip (or the whole audio clip). */
+const Waveform = memo(function Waveform({
+  path,
+  clip: c,
+  sourceIn,
+  width,
+  height,
+  strip,
+  zoom,
+}: {
+  path: string;
+  clip: Clip;
+  sourceIn: number;
+  width: number;
+  height: number;
+  strip: boolean;
+  zoom: number;
+}) {
+  const peaks = usePeaks(path);
+  const ref = useRef<HTMLCanvasElement>(null);
+  const rate = speedOf(c);
+  const reverse = isReverse(c);
+  const gain = Math.min(4, 10 ** (c.audio.volumeDb / 20));
+  useEffect(() => {
+    const cv = ref.current;
+    if (!cv || !peaks) return;
+    cv.width = Math.min(4096, Math.max(2, Math.round(width)));
+    cv.height = Math.max(2, Math.round(height));
+    drawWaveform(cv, peaks, sourceIn, (width / zoom) * rate, {
+      color: strip ? "rgba(140, 190, 255, 0.9)" : "rgba(220, 255, 240, 0.6)",
+      gain,
+      reverse,
+    });
+  }, [peaks, sourceIn, width, height, zoom, rate, reverse, gain, strip]);
+  if (!peaks) return null;
+  return <canvas ref={ref} className={`waveform ${strip ? "strip" : ""}`} style={{ height }} />;
+});
+
+/** Safety cap on tiles drawn for one clip (the visible window is normally far fewer). */
+const MAX_TILES = 400;
 
 /**
- * Frame tiles along a video clip: each tile shows the frame from the source time at its position,
- * picked out of the media's filmstrip sprite (N frames spread evenly over the file).
+ * Frame tiles along a video clip: each tile keeps the video's aspect ratio and shows the frame from the source
+ * time at its position, picked out of the media's filmstrip sprite (N frames spread evenly over the file).
+ * Zooming in adds more tiles instead of stretching them; only tiles inside the visible window are drawn.
  */
 const Filmstrip = memo(function Filmstrip({
   media,
   sourceIn,
   width,
   height,
+  bottom = 0,
   zoom,
+  visFrom,
+  visTo,
 }: {
   media: MediaItem;
   sourceIn: number;
   width: number;
   height: number;
+  /** space left free under the tiles (the audio strip) */
+  bottom?: number;
   zoom: number;
+  /** visible range in clip-local pixels */
+  visFrom: number;
+  visTo: number;
 }) {
   const n = media.filmstripCount!;
   const aspect = media.width && media.height ? media.width / media.height : 16 / 9;
-  let tileW = Math.max(16, Math.round(height * aspect));
-  let count = Math.ceil(width / tileW);
-  if (count > MAX_TILES) {
-    count = MAX_TILES;
-    tileW = width / MAX_TILES;
-  }
+  const tileW = Math.max(16, Math.round(height * aspect));
+  const count = Math.ceil(width / tileW);
+  const i0 = Math.max(0, Math.floor(visFrom / tileW));
+  const i1 = Math.min(count, Math.max(i0, Math.ceil(visTo / tileW)), i0 + MAX_TILES);
   const url = `url("${fileUrl(media.filmstrip!)}")`;
   const tiles: React.ReactNode[] = [];
-  for (let i = 0; i < count; i++) {
+  for (let i = i0; i < i1; i++) {
     // source time at the middle of this tile → nearest sprite frame
     const t = sourceIn + ((i + 0.5) * tileW) / zoom;
     const idx = Math.min(n - 1, Math.max(0, Math.floor((t / media.duration) * n)));
@@ -726,16 +1043,22 @@ const Filmstrip = memo(function Filmstrip({
       />,
     );
   }
-  return <div className="filmstrip">{tiles}</div>;
+  return (
+    <div className="filmstrip" style={{ bottom }}>
+      {tiles}
+    </div>
+  );
 });
 
 function ClipMenu({ x, y, clipId, onClose }: { x: number; y: number; clipId: string; onClose: () => void }) {
+  useBindingsVersion();
   const project = useStore((s) => s.project);
+  const pluginItems = usePlugins((st) => st.clipMenu);
   const c = project.clips.find((cl) => cl.id === clipId);
   if (!c) return null;
   const m = getMedia(project, c.mediaId);
   const s = useStore.getState();
-  const item = (label: string, fn: () => void, disabled = false) => (
+  const item =(label: string, fn: () => void, disabled = false) => (
     <button
       disabled={disabled}
       onClick={() => {
@@ -749,14 +1072,27 @@ function ClipMenu({ x, y, clipId, onClose }: { x: number; y: number; clipId: str
   const ph = s.playhead;
   return (
     <div className="ctx-menu" style={{ left: x, top: y }} onPointerDown={(e) => e.stopPropagation()}>
-      {item("재생 헤드에서 분할  Ctrl+B", () => s.splitAt(c.id, ph), !(ph > c.start && ph < clipEnd(c)))}
+      {item(_t("재생 헤드에서 분할  {0}", shortcutLabel("clip.split")), () => s.splitAt(c.id, ph), !(ph > c.start && ph < clipEnd(c)))}
       {c.type === "video" && c.audioDetached
-        ? item("오디오 복원  Ctrl+Shift+S", () => s.toggleDetachAudio())
-        : item("오디오 분리  Ctrl+Shift+S", () => s.detachAudio(c.id), !(c.type === "video" && m?.hasAudio))}
-      {item(c.disabled ? "클립 활성화  V" : "클립 비활성화  V", () => s.toggleClipsEnabled())}
-      {item("복사  Ctrl+C", () => s.copySelection())}
-      {item("잘라내기  Ctrl+X", () => s.cutSelection())}
-      {item("삭제  Del", () => s.deleteSelected())}
+        ? item(_t("오디오 복원  {0}", shortcutLabel("audio.detach")), () => s.toggleDetachAudio())
+        : item(_t("오디오 분리  {0}", shortcutLabel("audio.detach")), () => s.detachAudio(c.id), !(c.type === "video" && m?.hasAudio))}
+      {item(`${c.disabled ? _t("클립 활성화") : _t("클립 비활성화")}  ${shortcutLabel("clip.toggleEnabled")}`, () => s.toggleClipsEnabled())}
+      {c.type === "compound"
+        ? item(_t("컴파운드 클립 해제  {0}", shortcutLabel("clip.uncompound")), () => s.breakCompound())
+        : item(_t("컴파운드 클립 만들기  {0}", shortcutLabel("clip.compound")), () => s.makeCompound())}
+      {item(_t("복사  {0}", shortcutLabel("edit.copy")), () => s.copySelection())}
+      {item(_t("속성 복사  {0}", shortcutLabel("edit.copyAttrs")), () => s.copyAttrs())}
+      {item(_t("속성 붙여넣기…  {0}", shortcutLabel("edit.pasteAttrs")), () => s.openPasteAttrs(), !s.attrClip)}
+      {item(_t("잘라내기  {0}", shortcutLabel("edit.cut")), () => s.cutSelection())}
+      {item(_t("삭제  {0}", shortcutLabel("edit.delete")), () => s.deleteSelected())}
+      {pluginItems
+        .filter((p) => !p.when || p.when(c))
+        .map((p, i) => (
+          <Fragment key={`${p.pluginId}:${p.id}`}>
+            {i === 0 && <div className="ctx-sep" />}
+            {item(p.label, () => p.onClick(c))}
+          </Fragment>
+        ))}
     </div>
   );
 }

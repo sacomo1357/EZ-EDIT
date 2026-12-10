@@ -31,7 +31,33 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "msi"],
+    "publisher": "EZ EDIT",
+    "copyright": "Copyright (C) 2026 EZ EDIT",
+    "category": "Video",
+    "shortDescription": "EZ EDIT - local non-linear video editor",
+    "longDescription": "EZ EDIT is a lightweight local non-linear video editor: multi-track timeline, keyframes, transitions, colour grading, subtitles and MP4 export. FFmpeg is bundled.",
+    "license": "AGPL-3.0",
+    "licenseFile": "../LICENSE",
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "installMode": "currentUser",
+        "languages": ["Korean", "English"],
+        "displayLanguageSelector": false
+      },
+      "wix": {
+        "language": "ko-KR"
+      }
+    },
+    "externalBin": [
+      "binaries/ffmpeg",
+      "binaries/ffprobe"
+    ],
+    "resources": {
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../LICENSE": "LICENSE"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

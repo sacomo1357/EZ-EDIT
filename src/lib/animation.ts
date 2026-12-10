@@ -1,5 +1,6 @@
 import type { AnimComboType, AnimEdgeType, Clip, ClipAnim, Transform } from "../types";
 import { transformAt } from "./keyframes";
+import { _t } from "./i18n";
 
 /**
  * Animation presets (entrance / exit / combo loop) layered on top of a clip's transform and keyframes.
@@ -27,36 +28,36 @@ export const COMBO_TYPES: AnimComboType[] = ["pulse", "swing", "float", "shake",
 
 export const EDGE_LABEL: Record<"in" | "out", Record<AnimEdgeType, string>> = {
   in: {
-    fade: "페이드 인",
-    zoomIn: "확대 등장",
-    zoomOut: "축소 등장",
-    slideL: "왼쪽에서",
-    slideR: "오른쪽에서",
-    slideU: "위에서",
-    slideD: "아래에서",
-    spin: "회전 등장",
-    pop: "팝",
+    fade: _t("페이드 인"),
+    zoomIn: _t("확대 등장"),
+    zoomOut: _t("축소 등장"),
+    slideL: _t("왼쪽에서"),
+    slideR: _t("오른쪽에서"),
+    slideU: _t("위에서"),
+    slideD: _t("아래에서"),
+    spin: _t("회전 등장"),
+    pop: _t("팝"),
   },
   out: {
-    fade: "페이드 아웃",
-    zoomIn: "축소 퇴장",
-    zoomOut: "확대 퇴장",
-    slideL: "왼쪽으로",
-    slideR: "오른쪽으로",
-    slideU: "위로",
-    slideD: "아래로",
-    spin: "회전 퇴장",
-    pop: "팝",
+    fade: _t("페이드 아웃"),
+    zoomIn: _t("축소 퇴장"),
+    zoomOut: _t("확대 퇴장"),
+    slideL: _t("왼쪽으로"),
+    slideR: _t("오른쪽으로"),
+    slideU: _t("위로"),
+    slideD: _t("아래로"),
+    spin: _t("회전 퇴장"),
+    pop: _t("팝"),
   },
 };
 
 export const COMBO_LABEL: Record<AnimComboType, string> = {
-  pulse: "맥박 (확대·축소)",
-  swing: "흔들기 (좌우 회전)",
-  float: "둥실 (위아래)",
-  shake: "떨림",
-  spin: "계속 회전",
-  blink: "깜빡임",
+  pulse: _t("맥박 (확대·축소)"),
+  swing: _t("흔들기 (좌우 회전)"),
+  float: _t("둥실 (위아래)"),
+  shake: _t("떨림"),
+  spin: _t("계속 회전"),
+  blink: _t("깜빡임"),
 };
 
 export const DEFAULT_EDGE_DUR = 0.5;
